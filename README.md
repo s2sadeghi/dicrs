@@ -7,6 +7,9 @@
 
 ### Leitner System:
 - Enable the Leitner review system to learn and review words effectively.
+- Cards that are due today are selected first. If no cards are due, the current selection is left unchanged.
+- Correct answers advance a card through five boxes; cards are removed after successfully completing the fifth box.
+- Incorrect answers schedule the card for the next day. Two consecutive incorrect answers move a card down one box (unless it is already in box 1).
 - Key bindings:
   - `Y`: Mark word as "correct".
   - `N`: Mark word as "incorrect".
@@ -34,7 +37,7 @@
    cargo build --release
     ```
 
-3. add your dictionaries to
+3. Add valid SQLite dictionary files (`.db`) containing a `dictionary` table with `word` and `definition` columns to:
     `.local/share/dicrs/dictionaries`
 
 4. Run the binary:
@@ -47,11 +50,9 @@
 ## Usage
 
 ### Navigation:
-- **Search Terms:**
-  - Type the term and press `Enter` to search.
-- **Navigate Results:**
-  - `Up/Down Arrows`: Move through search results.
-  - `Shift + Up/Down Arrows`: Jump 10 entries.
+- **Search Terms:** Type a prefix and press `Enter` to find the first matching entry in the database's natural SQLite retrieval order. `%`, `_`, and `!` are treated as literal characters in the search term.
+- **Navigate Entries:** `Up/Down Arrows` move one entry; `Shift + Up/Down Arrows` jump 10 entries.
+- Dicrs does not alphabetically sort dictionaries or words. It keeps only SQLite row IDs in memory and loads the visible words on demand to reduce RAM usage.
 
 ### Switching Modes:
 - `Alt + L`: Switch to Leitner Mode.
@@ -64,13 +65,23 @@
 
 ## Configuration
 
-Enable or disable features by using Cargo features:
-- **Leitner Mode:**
-  - Default: Enabled.
-  - Disable: Add `--no-default-features` when building.
+Optional Cargo features:
+- **Leitner Mode:** Enabled by default. Disable with `--no-default-features` (also removes the `chrono` dependency).
+- **Clipboard support (`Ctrl + Y`):** Enabled by default. Disable with `--no-default-features` or build with only the features you need.
 
 ```bash
+# Default build: Leitner and clipboard enabled
+cargo build --release
+
+# Lean build: Leitner enabled, clipboard disabled
+cargo build --release --no-default-features --features leitner
+
+# Minimal build: neither Leitner nor clipboard
 cargo build --release --no-default-features
+
+# Optional: optimize specifically for the CPU building the binary.
+# The resulting binary may not run on older/different CPUs.
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
 ---
@@ -80,7 +91,7 @@ cargo build --release --no-default-features
 | Key Combination      | Action                                     |
 |----------------------|-------------------------------------------|
 | `Ctrl + C`           | Exit application                          |
-| `Ctrl + Y`           | Copy current definition to clipboard      |
+| `Ctrl + Y`           | Copy current definition to clipboard |
 | `Alt + L`            | Switch to Leitner Mode                    |
 | `Alt + M`            | Toggle Compact Mode                       |
 | `Up/Down Arrows`     | Navigate entries                          |
