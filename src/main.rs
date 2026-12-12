@@ -23,10 +23,11 @@ mod leitner;
 #[cfg(feature = "leitner")]
 use leitner::Leitner;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    Default,
-    Minimal,
+    Indexed,
+    Compact,
+    All,
     #[cfg(feature = "leitner")]
     Leitner,
 }
@@ -36,12 +37,17 @@ struct App {
     definition: String,
     selected_index: usize,
     dictionary_index: usize,
+    // One long-lived connection for the currently selected dictionary. It is
+    // replaced only by create() when the user switches dictionaries.
     conn: Connection,
     word_ids: Vec<i64>,
     databases: Vec<PathBuf>,
+    // Persistent connections used by All mode; opened lazily on first entry.
+    all_connections: Vec<Connection>,
     #[cfg(feature = "leitner")]
     leitner: Leitner,
     mode: Mode,
+    live_search: bool,
     scroll: u16,
     #[cfg(feature = "clipboard")]
     clipboard: Option<ClipboardContext>,
@@ -53,7 +59,59 @@ struct DicEntry {
     definition: String,
 }
 
+#[derive(Default)]
+struct CliArgs {
+    word: Option<String>,
+    mode: Option<String>,
+    output_only: bool,
+    dictionaries: Vec<String>,
+    live_search: bool,
+}
+
+fn parse_args() -> Result<CliArgs, Box<dyn Error>> {
+    let mut args = std::env::args().skip(1);
+    let mut parsed = CliArgs::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-w" | "--word" => parsed.word = Some(args.next().ok_or("--word requires a value")?),
+            "-m" | "--mode" => parsed.mode = Some(args.next().ok_or("--mode requires a value")?),
+            "-o" | "--output" => parsed.output_only = true,
+            "-s" | "--live-search" | "--search-as-you-type" => parsed.live_search = true,
+            "-d" | "--dictionary" => {
+                let value = args.next().ok_or("--dictionary requires a value")?;
+                parsed.dictionaries.extend(
+                    value.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned),
+                );
+            }
+            "-h" | "--help" => {
+                println!("dicrs [OPTIONS]\n\n-w, --word WORD          Search for a word on startup\n-m, --mode MODE          Mode: all (default), indexed, compact, leitner\n-o, --output             Print results and exit without opening the TUI\n-d, --dictionary NAME    Restrict search to dictionary name(s); comma-separated or repeat -d\n-s, --live-search        Search whenever the input changes (default: Enter to search)\n-h, --help               Show this help");
+                std::process::exit(0);
+            }
+            unknown => return Err(format!("Unknown argument: {unknown} (use --help)").into()),
+        }
+    }
+    if parsed.output_only && parsed.word.is_none() {
+        return Err("--output requires --word".into());
+    }
+    if !parsed.dictionaries.is_empty()
+        && !parsed.output_only
+        && parsed.mode.as_deref().is_some_and(|mode| !matches!(mode, "all"))
+    {
+        return Err("--dictionary can only be used with --mode all (or the default all mode)".into());
+    }
+    Ok(parsed)
+}
+
+fn dictionary_matches(path: &Path, requested: &str) -> bool {
+    let stem = path.file_stem().and_then(|name| name.to_str()).unwrap_or_default();
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    stem.eq_ignore_ascii_case(requested)
+        || file_name.eq_ignore_ascii_case(requested)
+        || format!("{stem}.db").eq_ignore_ascii_case(requested)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    let args = parse_args()?;
     let home_dir = std::env::var_os("HOME").ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "HOME environment variable not set")
     })?;
@@ -61,23 +119,38 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&dicpath)?;
     init_error_hooks();
 
-    // Load and validate the dictionaries before enabling raw terminal mode.
-    let mut app = App::default(dicpath, Mode::Default)?;
+    let mode = match args.mode.as_deref().unwrap_or("all") {
+        "all" => Mode::All,
+        "indexed" | "default" => Mode::Indexed,
+        "compact" | "minimal" => Mode::Compact,
+        #[cfg(feature = "leitner")]
+        "leitner" => Mode::Leitner,
+        other => return Err(format!("Unknown mode: {other}. Use all, indexed, compact, or leitner.").into()),
+    };
+
+    // Load and validate dictionaries before enabling raw terminal mode.
+    let mut app = App::default(dicpath, mode, &args.dictionaries)?;
+    app.live_search = args.live_search;
+    if app.mode == Mode::All {
+        app.word_ids.clear();
+        app.definition.clear();
+    }
+    if let Some(word) = args.word.as_deref() {
+        app.input = word.to_owned();
+        if app.mode == Mode::All || args.output_only {
+            app.query_all_dictionaries(app.input.clone());
+        } else {
+            app.query_db(app.input.clone());
+        }
+        if args.output_only {
+            if !app.definition.is_empty() {
+                println!("{}", app.definition);
+            }
+            return Ok(());
+        }
+    }
 
     let terminal = init_terminal()?;
-    let size = match terminal.size() {
-        Ok(size) => size,
-        Err(error) => {
-            let _ = restore_terminal();
-            return Err(Box::new(error));
-        }
-    };
-    app.mode = if size.height > 16 && size.width > 54 {
-        Mode::Default
-    } else {
-        Mode::Minimal
-    };
-
     if let Err(error) = stdout().execute(SetTitle("dic.rs")) {
         let _ = restore_terminal();
         return Err(Box::new(error));
@@ -127,7 +200,7 @@ fn restore_terminal() -> io::Result<()> {
 }
 
 impl App {
-    fn default(dicpath: PathBuf, mode: Mode) -> Result<Self, Box<dyn Error>> {
+    fn default(dicpath: PathBuf, mode: Mode, requested_dictionaries: &[String]) -> Result<Self, Box<dyn Error>> {
         let mut databases = Vec::new();
         for entry in fs::read_dir(&dicpath)? {
             let path = entry?.path();
@@ -138,7 +211,20 @@ impl App {
                 .unwrap_or(false);
 
             if path.is_file() && has_db_extension && is_dictionary_database(&path) {
-                databases.push(path);
+                if requested_dictionaries.is_empty()
+                    || requested_dictionaries.iter().any(|name| dictionary_matches(&path, name))
+                {
+                    databases.push(path);
+                }
+            }
+        }
+
+        if !requested_dictionaries.is_empty() {
+            let unmatched: Vec<&String> = requested_dictionaries.iter()
+                .filter(|requested| !databases.iter().any(|path| dictionary_matches(path, requested)))
+                .collect();
+            if !unmatched.is_empty() {
+                return Err(format!("Dictionary not found: {}", unmatched.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", ")).into());
             }
         }
 
@@ -150,7 +236,12 @@ impl App {
             .into());
         };
         let conn = open_dictionary(first_database)?;
-        let word_ids = load_dictionary_index(&conn)?;
+        // All mode does not need a word index; avoid scanning every ROWID at startup.
+        let word_ids = if mode == Mode::All {
+            Vec::new()
+        } else {
+            load_dictionary_index(&conn)?
+        };
 
         #[cfg(feature = "leitner")]
         let leitner = {
@@ -166,14 +257,20 @@ impl App {
             conn,
             word_ids,
             databases,
+            all_connections: Vec::new(),
             #[cfg(feature = "leitner")]
             leitner,
             mode,
+            live_search: false,
             scroll: 0,
             #[cfg(feature = "clipboard")]
             clipboard: None,
         };
-        app.update_by_index(0);
+        if app.mode == Mode::All {
+            app.ensure_all_connections();
+        } else {
+            app.update_by_index(0);
+        }
         Ok(app)
     }
 
@@ -232,9 +329,15 @@ impl App {
                    LIMIT 1";
         let pattern = format!("{}%", escape_like_pattern(&word));
 
-        match self.conn.query_row(sql, params![pattern], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        }) {
+        // Reuse the prepared statement on this persistent connection. Dropping
+        // the statement after the query does not close the SQLite connection.
+        let result = self.conn.prepare_cached(sql).and_then(|mut stmt| {
+            stmt.query_row(params![pattern], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+        });
+
+        match result {
             Ok((row_id, definition)) => {
                 if let Some(index) = self.word_ids.iter().position(|id| *id == row_id) {
                     self.selected_index = index;
@@ -251,17 +354,45 @@ impl App {
         self.scroll = 0;
     }
 
+    fn ensure_all_connections(&mut self) {
+        if !self.all_connections.is_empty() {
+            return;
+        }
+        self.all_connections = self.databases.iter()
+            .filter_map(|path| open_dictionary(path).ok())
+            .collect();
+    }
+
+    fn query_all_dictionaries(&mut self, word: String) {
+        let sql = "SELECT definition FROM dictionary WHERE word LIKE ?1 ESCAPE '!' LIMIT 1";
+        let pattern = format!("{}%", escape_like_pattern(&word));
+        let mut definitions = Vec::new();
+
+        // Reuse connections opened when entering All mode instead of reopening
+        // every SQLite database for each search.
+        for conn in &self.all_connections {
+            if let Ok(definition) = conn.query_row(sql, params![pattern], |row| {
+                row.get::<_, String>(0)
+            }) {
+                if !definition.trim().is_empty() {
+                    definitions.push(definition.replace('\r', "\n"));
+                }
+            }
+        }
+        self.definition = definitions.join("\n\n");
+        self.scroll = 0;
+    }
+
     fn query_definition_by_index(&self, index: usize) -> String {
         let Some(row_id) = self.word_ids.get(index) else {
             return String::new();
         };
 
         self.conn
-            .query_row(
-                "SELECT definition FROM dictionary WHERE ROWID = ?1",
-                params![row_id],
-                |row| row.get::<_, String>(0),
-            )
+            .prepare_cached("SELECT definition FROM dictionary WHERE ROWID = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![row_id], |row| row.get::<_, String>(0))
+            })
             .map(|definition| definition.replace('\r', "\n"))
             .unwrap_or_else(|_| "Not found!".to_string())
     }
@@ -272,16 +403,15 @@ impl App {
         };
 
         self.conn
-            .query_row(
-                "SELECT word, definition FROM dictionary WHERE ROWID = ?1",
-                params![row_id],
-                |row| {
+            .prepare_cached("SELECT word, definition FROM dictionary WHERE ROWID = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![row_id], |row| {
                     Ok(DicEntry {
                         word: row.get(0)?,
                         definition: row.get::<_, String>(1)?.replace('\r', "\n"),
                     })
-                },
-            )
+                })
+            })
             .unwrap_or_else(|_| DicEntry {
                 word: String::new(),
                 definition: "Not found!".to_string(),
@@ -297,6 +427,49 @@ impl App {
                 }
 
                 use KeyCode::*;
+                if self.mode == Mode::All {
+                    if is_backspace_key(key.code, key.modifiers) {
+                        self.handle_backspace(key.modifiers.intersects(KeyModifiers::ALT));
+                        continue;
+                    }
+                    match key.code {
+                        PageUp => self.scroll = self.scroll.saturating_sub(10),
+                        PageDown => self.scroll = self.scroll.saturating_add(10),
+                        Up => self.scroll = self.scroll.saturating_sub(2),
+                        Down => self.scroll = self.scroll.saturating_add(2),
+                        Char('m') if key.modifiers.intersects(KeyModifiers::ALT) => {
+                            self.cycle_display_mode();
+                        }
+                        Char('l') if key.modifiers.intersects(KeyModifiers::ALT) => {
+                            #[cfg(feature = "leitner")]
+                            {
+                                self.mode = Mode::Leitner;
+                                self.leitner.next();
+                                self.scroll = 0;
+                            }
+                        }
+                        Char('c') if key.modifiers.intersects(KeyModifiers::CONTROL) => return Ok(()),
+                        Char('y') if key.modifiers == KeyModifiers::CONTROL => {
+                            #[cfg(feature = "clipboard")]
+                            if let Some(ref mut clipboard) = self.clipboard {
+                                let _ = clipboard.set_contents(self.definition.clone());
+                            }
+                        }
+                        Enter => self.query_all_dictionaries(self.input.clone()),
+                        Char(character)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            self.input.push(character);
+                            if self.live_search {
+                                self.search_on_input_change();
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 #[cfg(feature = "leitner")]
                 if self.mode == Mode::Leitner {
                     match key.code {
@@ -315,12 +488,16 @@ impl App {
                         (Char('y'), KeyModifiers::NONE) => self.review_leitner(true),
                         (Char('n'), KeyModifiers::NONE) => self.review_leitner(false),
                         (Char('l'), KeyModifiers::ALT) => {
-                            self.mode = Mode::Default;
+                            self.mode = Mode::Indexed;
+                            if self.word_ids.is_empty() {
+                                if let Some(path) = self.databases.get(self.dictionary_index).cloned() {
+                                    let _ = self.create(path);
+                                }
+                            }
                             self.update_by_index(0);
                         }
                         (Char('m'), KeyModifiers::ALT) => {
-                            self.mode = Mode::Minimal;
-                            self.update_by_index(0);
+                            self.cycle_display_mode();
                         }
                         (Up, KeyModifiers::NONE) => self.leitner.update_index_by(-1),
                         (Down, KeyModifiers::NONE) => self.leitner.update_index_by(1),
@@ -333,15 +510,17 @@ impl App {
                     continue;
                 }
 
-                // These keys can carry terminal-specific modifier flags. Match their
-                // key codes directly so PageUp/PageDown and Backspace remain reliable.
+                // Some terminals (notably xterm/urxvt configurations) send the
+                // Backspace key as Ctrl+H or as a raw BS/DEL character instead of
+                // KeyCode::Backspace. Normalize all common encodings here.
+                if is_backspace_key(key.code, key.modifiers) {
+                    self.handle_backspace(key.modifiers.intersects(KeyModifiers::ALT));
+                    continue;
+                }
+
                 match key.code {
                     PageDown => self.scroll = self.scroll.saturating_add(5),
                     PageUp => self.scroll = self.scroll.saturating_sub(5),
-                    Backspace if key.modifiers == KeyModifiers::ALT => {
-                        delete_last_word(&mut self.input)
-                    }
-                    Backspace => { self.input.pop(); }
                     _ => {}
                 }
 
@@ -353,13 +532,7 @@ impl App {
                             let _ = clipboard.set_contents(self.definition.to_owned());
                         }
                     }
-                    (Char('m'), KeyModifiers::ALT) => {
-                        self.mode = if self.mode != Mode::Minimal {
-                            Mode::Minimal
-                        } else {
-                            Mode::Default
-                        };
-                    }
+                    (Char('m'), KeyModifiers::ALT) => self.cycle_display_mode(),
                     #[cfg(feature = "leitner")]
                     (Char('l'), KeyModifiers::ALT) => {
                         self.mode = Mode::Leitner;
@@ -383,11 +556,77 @@ impl App {
                     (Down, KeyModifiers::SHIFT) => self.update_by_index(10),
                     (Left, KeyModifiers::NONE) => self.change_database(-1),
                     (Right, KeyModifiers::NONE) => self.change_database(1),
-                    (Enter, KeyModifiers::NONE) => self.query_db(self.input.clone()),
-                    (Char(character), _) => self.input.push(character),
+                    (Enter, KeyModifiers::NONE) => {
+                        if self.mode == Mode::All {
+                            self.query_all_dictionaries(self.input.clone());
+                        } else {
+                            self.query_db(self.input.clone());
+                        }
+                    },
+                    (Char(character), modifiers)
+                        if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        self.input.push(character);
+                        if self.live_search {
+                            self.search_on_input_change();
+                        }
+                    }
                     _ => {}
                 }
             }
+        }
+    }
+
+    fn handle_backspace(&mut self, delete_word: bool) {
+        if delete_word {
+            delete_last_word(&mut self.input);
+        } else {
+            self.input.pop();
+        }
+
+        if self.live_search {
+            self.search_on_input_change();
+        }
+    }
+
+    fn search_on_input_change(&mut self) {
+        if self.input.is_empty() {
+            self.definition.clear();
+            self.scroll = 0;
+            return;
+        }
+
+        match self.mode {
+            Mode::All => self.query_all_dictionaries(self.input.clone()),
+            Mode::Indexed | Mode::Compact => self.query_db(self.input.clone()),
+            #[cfg(feature = "leitner")]
+            Mode::Leitner => {}
+        }
+    }
+
+    fn cycle_display_mode(&mut self) {
+        self.mode = match self.mode {
+            Mode::All => Mode::Indexed,
+            Mode::Indexed => Mode::Compact,
+            Mode::Compact => Mode::All,
+            #[cfg(feature = "leitner")]
+            Mode::Leitner => Mode::All,
+        };
+        self.scroll = 0;
+        if self.mode == Mode::All {
+            self.word_ids.clear();
+            self.ensure_all_connections();
+            self.definition.clear();
+        } else if self.mode == Mode::Indexed || self.mode == Mode::Compact {
+            // Release All-mode connections when leaving that mode.
+            self.all_connections.clear();
+            // Restore the current dictionary index after leaving all-dictionaries mode.
+            if self.word_ids.is_empty() {
+                if let Some(path) = self.databases.get(self.dictionary_index).cloned() {
+                    let _ = self.create(path);
+                }
+            }
+            self.update_by_index(0);
         }
     }
 
@@ -521,8 +760,9 @@ fn visible_range(selected_index: usize, item_count: usize, height: usize) -> (us
 
 fn ui(frame: &mut Frame, app: &mut App) {
     match app.mode {
-        Mode::Default => render_default_mode(frame, app),
-        Mode::Minimal => render_minimal_mode(frame, app),
+        Mode::Indexed => render_default_mode(frame, app),
+        Mode::Compact => render_minimal_mode(frame, app),
+        Mode::All => render_all_mode(frame, app),
         #[cfg(feature = "leitner")]
         Mode::Leitner => render_leitner_mode(frame, app),
     }
@@ -606,6 +846,28 @@ fn render_minimal_mode(frame: &mut Frame, app: &mut App) {
     frame.render_widget(definition, definition_area);
 }
 
+fn render_all_mode(frame: &mut Frame, app: &mut App) {
+    let vertical = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]);
+    let [input_area, definition_area] = vertical.areas(frame.area());
+    let input = Paragraph::new(app.input.as_str())
+    .style(Style::new().fg(Color::LightCyan))
+    .block(
+        Block::bordered()
+            .border_style(Style::new().fg(Color::Reset))
+            .title("Input"),
+    );
+    frame.render_widget(input, input_area);
+
+    app.scroll = app.scroll.min(calculate_max_scroll(
+        app.definition.as_str(), definition_area.width, definition_area.height,
+    ));
+    let definition = Paragraph::new(app.definition.as_str())
+        .block(Block::default().borders(Borders::ALL).title("Definitions"))
+        .scroll((app.scroll, 0))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(definition, definition_area);
+}
+
 #[cfg(feature = "leitner")]
 fn render_leitner_mode(frame: &mut Frame, app: &mut App) {
     let horizontal = Layout::horizontal([Constraint::Length(18), Constraint::Min(24)]);
@@ -681,6 +943,14 @@ fn escape_like_pattern(input: &str) -> String {
     escaped
 }
 
+fn is_backspace_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    matches!(
+        code,
+        KeyCode::Backspace | KeyCode::Char('\u{0008}') | KeyCode::Char('\u{007f}')
+    ) || (matches!(code, KeyCode::Char('h' | 'H'))
+        && modifiers.intersects(KeyModifiers::CONTROL))
+}
+
 fn delete_last_word(buffer: &mut String) {
     if let Some(pos) = buffer.rfind(|character: char| !character.is_whitespace()) {
         let last_space = buffer[..pos].rfind(|character: char| character.is_whitespace());
@@ -694,10 +964,21 @@ fn delete_last_word(buffer: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        calculate_max_scroll, escape_like_pattern, load_dictionary_index, load_visible_words,
-        visible_range,
+        calculate_max_scroll, escape_like_pattern, is_backspace_key, load_dictionary_index,
+        load_visible_words, visible_range,
     };
+    use crossterm::event::{KeyCode, KeyModifiers};
     use rusqlite::Connection;
+
+    #[test]
+    fn backspace_accepts_common_terminal_encodings() {
+        assert!(is_backspace_key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(is_backspace_key(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(is_backspace_key(KeyCode::Char('H'), KeyModifiers::CONTROL));
+        assert!(is_backspace_key(KeyCode::Char('\u{0008}'), KeyModifiers::NONE));
+        assert!(is_backspace_key(KeyCode::Char('\u{007f}'), KeyModifiers::NONE));
+        assert!(!is_backspace_key(KeyCode::Char('h'), KeyModifiers::NONE));
+    }
 
     #[test]
     fn dictionary_index_preserves_non_contiguous_row_ids() {
@@ -738,5 +1019,13 @@ mod tests {
     #[test]
     fn search_wildcards_are_escaped() {
         assert_eq!(escape_like_pattern("a%b_c!d"), "a!%b!_c!!d");
+    }
+
+    #[test]
+    fn dictionary_names_match_stems_and_db_filenames_case_insensitively() {
+        use std::path::Path;
+        assert!(super::dictionary_matches(Path::new("/dicts/Oxford.db"), "oxford"));
+        assert!(super::dictionary_matches(Path::new("/dicts/Oxford.db"), "OXFORD.DB"));
+        assert!(!super::dictionary_matches(Path::new("/dicts/Oxford.db"), "Cambridge"));
     }
 }

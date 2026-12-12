@@ -1,28 +1,19 @@
 # Dicrs
 
-**Dicrs** is a simple and efficient dictionary application written in Rust.
+**Dicrs** is a lightweight terminal dictionary application written in Rust. It reads SQLite dictionary databases from `~/.local/share/dicrs/dictionaries/` and does not modify them.
 ---
 ![Alt text](screenshot.png?raw=true "dicrs")
 ---
 
-### Leitner System:
-- Enable the Leitner review system to learn and review words effectively.
-- Cards that are due today are selected first. If no cards are due, the current selection is left unchanged.
-- Correct answers advance a card through five boxes; cards are removed after successfully completing the fifth box.
-- Incorrect answers schedule the card for the next day. Two consecutive incorrect answers move a card down one box (unless it is already in box 1).
-- Key bindings:
-  - `Y`: Mark word as "correct".
-  - `N`: Mark word as "incorrect".
-  - `Enter` or `Space`: Show the definition of the selected word.
-  - `Alt + L`: Switch to Default Mode.
-  - `Alt + M`: Switch to Compact Mode.
-  - `Up/Down Arrows`: Navigate the word index.
+## Modes
 
-### Compact Mode:
-- Minimal user interface to focus on essential functionality.
-- Toggle compact mode with `Alt + M`.
+Dicrs has three display modes. Press `Alt + M` to cycle through them:
 
----
+1. **All** (default): searches all selected dictionaries and displays every matching definition together. It does not show dictionary names or a word index. Dictionaries without a match are omitted.
+2. **Indexed**: shows the dictionary selector, word index, and definition pane.
+3. **Compact**: hides the word index while keeping the dictionary selector and definition pane.
+
+The cycle is `All → Indexed → Compact → All`. `Alt + L` opens Leitner mode when Leitner support is enabled.
 
 ## Installation
 
@@ -31,80 +22,113 @@
    git clone https://github.com/s2sadeghi/dicrs.git
    cd dicrs
    ```
-
-2. Build the project using Cargo:
+2. Build:
    ```bash
    cargo build --release
-    ```
-
-3. Add valid SQLite dictionary files (`.db`) containing a `dictionary` table with `word` and `definition` columns to:
-    `.local/share/dicrs/dictionaries`
-
-4. Run the binary:
+   ```
+3. Put valid `.db` SQLite dictionaries in:
+   ```text
+   ~/.local/share/dicrs/dictionaries/
+   ```
+   Each database must contain a `dictionary` table with `word` and `definition` columns.
+4. Run:
    ```bash
    ./target/release/dicrs
    ```
 
----
+## Command-line options
 
-## Usage
+| Option | Description |
+|---|---|
+| `-w`, `--word WORD` | Search for a word on startup. |
+| `-m`, `--mode MODE` | Start in `all` (default), `indexed`, `compact`, or `leitner` mode. |
+| `-o`, `--output` | Print matching definitions and exit without starting the TUI. Requires `--word`. |
+| `-d`, `--dictionary NAME` | Restrict the search to one or more dictionaries. Use a database filename or filename without `.db`; repeat `-d` or use comma-separated names. |
+| `-h`, `--help` | Show help. |
 
-### Navigation:
-- **Search Terms:** Type a prefix and press `Enter` to find the first matching entry in the database's natural SQLite retrieval order. `%`, `_`, and `!` are treated as literal characters in the search term.
-- **Navigate Entries:** `Up/Down Arrows` move one entry; `Shift + Up/Down Arrows` jump 10 entries.
-- Dicrs does not alphabetically sort dictionaries or words. It keeps only SQLite row IDs in memory and loads the visible words on demand to reduce RAM usage.
-
-### Switching Modes:
-- `Alt + L`: Switch to Leitner Mode.
-- `Alt + M`: Toggle Compact Mode.
-
-### Managing Leitner Entries:
-- `~` (`): Add the current word and its definition to Leitner.
-
----
-
-## Configuration
-
-Optional Cargo features:
-- **Leitner Mode:** Enabled by default. Disable with `--no-default-features` (also removes the `chrono` dependency).
-- **Clipboard support (`Ctrl + Y`):** Enabled by default. Disable with `--no-default-features` or build with only the features you need.
+Examples:
 
 ```bash
-# Default build: Leitner and clipboard enabled
-cargo build --release
+# Start in the default all-dictionaries mode
+dicrs
 
-# Lean build: Leitner enabled, clipboard disabled
-cargo build --release --no-default-features --features leitner
+# Open the TUI with a word already searched
+dicrs --word apple
 
-# Minimal build: neither Leitner nor clipboard
-cargo build --release --no-default-features
+# Search only selected dictionaries in all mode
+dicrs --word apple --dictionary oxford,cambridge
 
-# Optional: optimize specifically for the CPU building the binary.
-# The resulting binary may not run on older/different CPUs.
-RUSTFLAGS="-C target-cpu=native" cargo build --release
+# Repeat the dictionary option
+dicrs -w apple -d oxford.db -d cambridge
+
+# Print definitions from all dictionaries and exit
+dicrs --word apple --output
+
+# Print definitions from selected dictionaries and exit
+dicrs -w apple -d oxford,cambridge -o
+
+# Start with the indexed or compact interface
+dicrs --mode indexed
+dicrs --mode compact
+
+# Enable search-as-you-type (including Backspace)
+dicrs --live-search
 ```
 
----
+`--dictionary` is intended for all-dictionaries searches (the default mode) and output-only searches. In output mode, results are printed without dictionary labels or TUI formatting. If no dictionary contains a match, nothing is printed.
 
-## Key Bindings
+## Navigation and key bindings
 
-| Key Combination      | Action                                     |
-|----------------------|-------------------------------------------|
-| `Ctrl + C`           | Exit application                          |
-| `Ctrl + Y`           | Copy current definition to clipboard |
-| `Alt + L`            | Switch to Leitner Mode                    |
-| `Alt + M`            | Toggle Compact Mode                       |
-| `Up/Down Arrows`     | Navigate entries                          |
-| `Shift + Up/Down`    | Jump 10 entries                           |
-| `Page Up/Page Down`  | Scroll definition                         |
-| `Left/Right Arrows`  | Switch between databases                  |
-| `Backspace`          | Delete last character in the search input |
-| `Alt + Backspace`    | Delete last word in the search input      |
-| Any Character        | Add character to the search input         |
+| Key | Action |
+|---|---|
+| `Ctrl + C` | Exit |
+| `Ctrl + Y` | Copy the current definition |
+| `Alt + M` | Cycle All → Indexed → Compact → All |
+| `Alt + L` | Enter/leave Leitner mode |
+| `Up` / `Down` | Move through the word index in Indexed mode |
+| `Shift + Up` / `Shift + Down` | Jump 10 entries |
+| `Left` / `Right` | Switch dictionaries in Indexed and Compact modes |
+| `Enter` | Search the current input in every mode |
+| `Backspace` | Delete the last character; supports Backspace, Ctrl+H, and raw BS/DEL terminal encodings. Does not search unless `--live-search` is enabled. |
+| `Alt + Backspace` | Delete the last word |
+| `Page Up` / `Page Down` | Scroll the definition pane |
+| `` ` `` | Add the selected word to Leitner |
 
----
+## Search behavior
+
+- By default, typing and Backspace only edit the input. Press `Enter` to search.
+- In Indexed and Compact modes, changing dictionaries with Left/Right searches the current input automatically.
+- Use `-s` or `--live-search` to search after every input change, including typing and Backspace.
+- Searches use a prefix match.
+- `%`, `_`, and `!` are treated as literal characters.
+- Dictionary and word order are not alphabetically sorted. Dicrs preserves SQLite's natural retrieval order.
+- Dictionary files are opened read-only.
+- The app stores row IDs rather than copying every word into memory, and loads visible words on demand.
+
+## Leitner
+
+Leitner support is enabled by default. Use `Y` to mark a card correct and `N` to mark it incorrect. Press `Enter` or `Space` to show the definition. Cards that are due today are selected first.
+
+## Build features
+
+Clipboard and Leitner support are enabled by default:
+
+```bash
+cargo build --release
+```
+
+Build without clipboard but keep Leitner:
+
+```bash
+cargo build --release --no-default-features --features leitner
+```
+
+Build without either optional feature:
+
+```bash
+cargo build --release --no-default-features
+```
 
 ## License
 
-This project is licensed under the terms of the [GPL-3.0 License](LICENSE).
-
+GPL-3.0. See [LICENSE](LICENSE).
